@@ -125,13 +125,44 @@ class ProductPDFParser:
         if not text:
             return ""
 
-        # Remove extra whitespace and normalize line breaks
-        text = re.sub(r'\s+', ' ', text.strip())
-        text = re.sub(r'\n\s*\n', '\n', text)
+        # Remove common PDF artifacts
+        text = re.sub(r'©\s*\d{4}.*?All rights reserved\.?', '', text, flags=re.IGNORECASE)
+        text = re.sub(r'\d+\s*(?:Business Office Performance Services|[A-Z][a-z]+\s+[A-Z][a-z]+)', ' ', text)
 
         # Fix common OCR issues
         text = text.replace('\u00a0', ' ')  # Replace non-breaking spaces
         text = text.replace('\u2022', '•')  # Normalize bullet points
+        text = text.replace('AI-generated content may be incorrect.', '')
+
+        # Add line breaks before section headers for better parsing
+        # Look for section headers that are merged with other text and separate them
+        section_patterns = [
+            (r'(\w)(Previous name for reference:)', r'\1\n\2'),
+            (r'(\w)(Differentiators)', r'\1\n\2'),
+            (r'(\w)(Product Capabilities)', r'\1\n\2'),
+            (r'(\w)(Market trends:?)', r'\1\n\2'),
+            (r'(\w)(Provider Challenges)', r'\1\n\2'),
+            (r'(\.)?(Target prospects)', r'\1\n\2'),
+            (r'(\w)(Target personas)', r'\1\n\2'),
+            (r'(\w)(Related Products)', r'\1\n\2'),
+            (r'(\w)(Competitors)', r'\1\n\2'),
+            (r'(\w)(Proof points)', r'\1\n\2'),
+            (r'(\w)(Pricing)', r'\1\n\2'),
+            (r'(\w)(Service Scope)', r'\1\n\2'),
+            (r'(\w)(Deployment Model)', r'\1\n\2'),
+            (r'(\w)(AI Powered\??)', r'\1\n\2'),
+            (r'(\w)(EMR Dependent\??)', r'\1\n\2'),
+            (r'(\w)(Market facing content)', r'\1\n\2'),
+            (r'(\w)(What to listen for)', r'\1\n\2'),
+            (r'(\w)(Questions to ask)', r'\1\n\2')
+        ]
+
+        for pattern, replacement in section_patterns:
+            text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+
+        # Clean up multiple spaces and normalize
+        text = re.sub(r'\s+', ' ', text.strip())
+        text = re.sub(r'\s*\n\s*', '\n', text)
 
         return text.strip()
 
@@ -169,8 +200,45 @@ class ProductPDFParser:
             return self._section_analysis_cache[cache_key]
 
         sections = []
-        lines = text.split('\n')
 
+        # Define known section patterns that appear in the actual PDF
+        known_sections = [
+            'Previous name for reference',
+            'Differentiators',
+            'Product Capabilities',
+            'Market trends',
+            'Provider Challenges',
+            'Target prospects',
+            'Target personas',
+            'Related Products',
+            'Competitors',
+            'Proof points',
+            'Pricing',
+            'Service Scope',
+            'Deployment Model',
+            'AI Powered',
+            'EMR Dependent',
+            'Market facing content',
+            'What to listen for',
+            'Questions to ask'
+        ]
+
+        # Look for these sections in the text (case insensitive)
+        for section in known_sections:
+            # Try different variations
+            patterns_to_try = [
+                re.escape(section) + r'\??:?',
+                re.escape(section) + r'\s*\??:?',
+                re.escape(section).replace(' ', r'\s+'),
+            ]
+
+            for pattern in patterns_to_try:
+                if re.search(pattern, text, re.IGNORECASE):
+                    sections.append(section)
+                    break
+
+        # Also try the original line-by-line approach for any we missed
+        lines = text.split('\n')
         for line in lines:
             line = line.strip()
             if not line or len(line) < 3 or len(line) > 50:
@@ -283,47 +351,67 @@ class ProductPDFParser:
 
     def extract_product_name_and_description(self, text: str) -> Tuple[str, str]:
         """Extract product name and description from the beginning of the page."""
-        lines = [line.strip() for line in text.split('\n') if line.strip()]
-
-        if not lines:
+        if not text:
             return "", ""
 
-        # Skip common headers that aren't product names
-        skip_patterns = [
-            r'^page\s+\d+', r'^business\s+office',
-            r'^\d+$', r'^target\s+', r'^related\s+'
+        # Look for the actual product name pattern in the messy text
+        # The product name usually appears early and is followed by description
+
+        # First try to find "Business Office Performance Services" or similar patterns
+        product_name_patterns = [
+            r'([A-Z][A-Za-z\s]{10,50}(?:Services?|Solutions?|Platform|System|Management))',
+            r'Business Office Performance Services',
+            r'([A-Z][A-Za-z\s]{5,30}(?:Performance|Management|Solutions?))',
         ]
 
         product_name = ""
+        for pattern in product_name_patterns:
+            match = re.search(pattern, text)
+            if match:
+                potential_name = match.group(1) if match.groups() else match.group(0)
+                # Clean up the name
+                potential_name = potential_name.strip()
+                if len(potential_name) > 5 and not any(skip in potential_name.lower()
+                                                      for skip in ['target', 'previous', 'differentiator']):
+                    product_name = potential_name
+                    break
+
+        # If no specific pattern found, try to extract from the beginning
+        if not product_name:
+            # Look for substantial text before "Previous name" or "Differentiators"
+            match = re.search(r'^(.*?)(?:Previous name|Differentiators)', text, re.IGNORECASE)
+            if match:
+                potential_text = match.group(1).strip()
+                # Extract the longest meaningful phrase
+                sentences = re.split(r'[.!?]', potential_text)
+                for sentence in sentences:
+                    sentence = sentence.strip()
+                    if len(sentence) > 10 and len(sentence) < 100:
+                        product_name = sentence
+                        break
+
+        # Extract description - look for text that describes the solution
+        description_patterns = [
+            r'A\s+customizable.*?(?=Previous name|Differentiators|$)',
+            r'((?:A|An)\s+[a-z].*?solution.*?)(?=Previous name|Differentiators|Target|$)',
+            r'(.*?management.*?solution.*?)(?=Previous name|Differentiators|$)'
+        ]
+
         product_description = ""
-        desc_lines = []
+        for pattern in description_patterns:
+            match = re.search(pattern, text, re.IGNORECASE | re.DOTALL)
+            if match:
+                desc = match.group(1) if match.groups() else match.group(0)
+                desc = desc.strip()
+                if len(desc) > 20:
+                    product_description = desc
+                    break
 
-        for i, line in enumerate(lines[:15]):  # Check first 15 lines
-            # Skip lines matching skip patterns
-            if any(re.match(pattern, line.lower()) for pattern in skip_patterns):
-                continue
-
-            # First substantial line is likely the product name
-            if not product_name and len(line) > 10:
-                product_name = line
-
-                # Collect next few lines as description
-                for j in range(i + 1, min(i + 5, len(lines))):
-                    next_line = lines[j]
-
-                    # Stop if we hit a section header
-                    if any(section.lower() in next_line.lower()
-                          for section in self.expected_sections):
-                        break
-
-                    # Stop if line looks like a header (short, capitalized)
-                    if len(next_line.split()) <= 3 and next_line.isupper():
-                        break
-
-                    desc_lines.append(next_line)
-
-                product_description = ' '.join(desc_lines)
-                break
+        # Clean up the extracted values
+        if product_name:
+            product_name = re.sub(r'\s+', ' ', product_name).strip()
+        if product_description:
+            product_description = re.sub(r'\s+', ' ', product_description).strip()
 
         return product_name, product_description
 
@@ -343,91 +431,85 @@ class ProductPDFParser:
         return ""
 
     def extract_section_content(self, text: str, section_name: str) -> str:
-        """Extract content for a specific section using dynamic section detection."""
+        """Extract content for a specific section using improved pattern matching."""
         if not text or not section_name:
             return ""
 
-        # Get all detected sections for this text
-        all_sections = self._detect_sections_in_text(text)
+        # Normalize section name for matching
+        section_name_clean = section_name.strip().rstrip(':')
 
-        # Find the best matching section (exact match or fuzzy match)
-        target_section = None
-        section_name_lower = section_name.lower()
+        # Create flexible patterns to find the section
+        patterns_to_try = [
+            # Exact match with optional colon and content until next section
+            rf'{re.escape(section_name_clean)}\s*:?\s*(.*?)(?=(?:Previous name|Differentiators|Product Capabilities|Market trends|Provider Challenges|Target prospects|Target personas|Related Products|Competitors|Proof points|Pricing|Service Scope|Deployment Model|AI Powered|EMR Dependent|Market facing content|What to listen for|Questions to ask))',
+            # More flexible word-boundary matching
+            rf'\b{re.escape(section_name_clean)}\b\s*:?\s*(.*?)(?=(?:Previous name|Differentiators|Product Capabilities|Market trends|Provider Challenges|Target prospects|Target personas|Related Products|Competitors|Proof points|Pricing|Service Scope|Deployment Model|AI Powered|EMR Dependent|Market facing content|What to listen for|Questions to ask))',
+            # Try with spaces as flexible whitespace
+            rf'{re.escape(section_name_clean).replace(" ", "\\s+")}\s*:?\s*(.*?)(?=(?:Previous name|Differentiators|Product Capabilities|Market trends|Provider Challenges|Target prospects|Target personas|Related Products|Competitors|Proof points|Pricing|Service Scope|Deployment Model|AI Powered|EMR Dependent|Market facing content|What to listen for|Questions to ask))'
+        ]
 
-        # Try exact match first
-        for section in all_sections:
-            if section.lower() == section_name_lower:
-                target_section = section
+        content = ""
+        for pattern in patterns_to_try:
+            match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
+            if match:
+                content = match.group(1).strip()
                 break
 
-        # Try fuzzy matching if no exact match
-        if not target_section:
-            for section in all_sections:
-                if (section_name_lower in section.lower() or
-                    section.lower() in section_name_lower or
-                    any(word in section.lower() for word in section_name_lower.split())):
-                    target_section = section
-                    break
+        # If still no match, try a simpler approach
+        if not content:
+            # Look for the section name anywhere and grab text after it
+            simple_pattern = rf'{re.escape(section_name_clean)}\s*:?\s*([^\n]*(?:\n[^\n]*)*?)(?=\n\s*[A-Z]|$)'
+            match = re.search(simple_pattern, text, re.IGNORECASE)
+            if match:
+                content = match.group(1).strip()
 
-        if not target_section:
-            return ""
+        # Clean up the extracted content
+        if content:
+            # Remove any section headers that got captured
+            content = re.sub(r'^(Previous name|Differentiators|Product Capabilities|Market trends|Provider Challenges|Target prospects|Target personas|Related Products|Competitors|Proof points|Pricing|Service Scope|Deployment Model|AI Powered|EMR Dependent|Market facing content|What to listen for|Questions to ask)\s*:?\s*', '', content, flags=re.IGNORECASE | re.MULTILINE)
 
-        # Create pattern to find the section content
-        escaped_section = re.escape(target_section)
+            # Clean up extra whitespace
+            content = re.sub(r'\s+', ' ', content).strip()
 
-        # Build stop pattern using all detected sections
-        stop_sections = [s for s in all_sections if s != target_section]
-        if stop_sections:
-            stop_pattern = '|'.join(re.escape(s) for s in stop_sections)
-            pattern = rf'{escaped_section}\s*:?\s*(.*?)(?=(?:{stop_pattern})|$)'
-        else:
-            pattern = rf'{escaped_section}\s*:?\s*(.*?)$'
-
-        match = re.search(pattern, text, re.DOTALL | re.IGNORECASE)
-        if match:
-            content = match.group(1).strip()
-
-            # Clean up the content
-            lines = content.split('\n')
-            cleaned_lines = []
-
-            for line in lines:
-                line = line.strip()
-                if not line:
-                    continue
-
-                # Stop if we hit another section header
-                if any(line.lower().startswith(section.lower()) for section in all_sections if section != target_section):
-                    break
-
-                cleaned_lines.append(line)
-
-            return '\n'.join(cleaned_lines).strip()
-
-        return ""
+        return content
 
     def extract_bullet_points(self, text: str) -> List[str]:
-        """Extract bullet points from text."""
+        """Extract bullet points from text with improved parsing."""
         if not text:
             return []
 
         bullet_points = []
-        lines = text.split('\n')
 
-        for line in lines:
-            line = line.strip()
-            match = re.match(self.bullet_pattern, line)
-            if match:
-                bullet_points.append(match.group(1).strip())
-            elif line and not bullet_points:
-                # If no bullets found, treat each non-empty line as a point
-                if len(line) > 10:  # Avoid very short lines
-                    bullet_points.append(line)
+        # First try to find explicit bullet points
+        bullet_matches = re.findall(r'•\s*([^•]+)', text)
+        if bullet_matches:
+            bullet_points = [point.strip() for point in bullet_matches if point.strip()]
 
-        return bullet_points
+        # If no bullets found, try other patterns
+        if not bullet_points:
+            # Try finding content separated by multiple spaces or line breaks
+            # This handles the case where bullets got lost in PDF extraction
+            lines = re.split(r'\s{3,}|\n+', text)
+            for line in lines:
+                line = line.strip()
+                if len(line) > 5 and len(line) < 200:  # Reasonable bullet point length
+                    # Skip section headers
+                    if not any(header in line for header in ['Differentiators', 'Capabilities', 'challenges', 'trends', 'prospects', 'personas', 'Products', 'Competitors', 'points', 'Pricing', 'Scope', 'Model', 'Powered', 'Dependent']):
+                        bullet_points.append(line)
+
+        # Clean up the bullet points
+        cleaned_points = []
+        for point in bullet_points:
+            # Remove any remaining bullet characters
+            point = re.sub(r'^[•·▪▫-]\s*', '', point)
+            point = point.strip()
+            if len(point) > 3:  # Keep only substantial content
+                cleaned_points.append(point)
+
+        return cleaned_points[:10]  # Limit to reasonable number
 
     def extract_target_info(self, text: str) -> Dict[str, Union[str, List[str], Dict[str, List[str]]]]:
-        """Extract target prospects and personas information."""
+        """Extract target prospects and personas information with improved parsing."""
         target_info = {
             "target_prospects": {"description": "", "bullet_points": []},
             "target_personas": {"decision_makers": [], "influencers": []},
@@ -437,30 +519,51 @@ class ProductPDFParser:
         prospects_content = self.extract_section_content(text, "Target prospects")
         if prospects_content:
             target_info["target_prospects"]["description"] = prospects_content
-            target_info["target_prospects"]["bullet_points"] = self.extract_bullet_points(prospects_content)
+            # Parse bullet points from prospects
+            prospects_points = self.extract_bullet_points(prospects_content)
+            # Also try to split by common patterns
+            if not prospects_points:
+                # Split by patterns that indicate separate items
+                parts = re.split(r'\s+(?=\$\d+|[A-Z].*(?:revenue|system|hospital|provider))', prospects_content)
+                prospects_points = [part.strip() for part in parts if len(part.strip()) > 5]
+            target_info["target_prospects"]["bullet_points"] = prospects_points
 
-        # Extract target personas
+        # Extract target personas with more flexible parsing
         personas_content = self.extract_section_content(text, "Target personas")
         if personas_content:
-            # Look for decision makers
-            dm_match = re.search(r'Decision makers?[:\s]*(.+?)(?=Influencers|$)',
-                               personas_content, re.IGNORECASE | re.DOTALL)
-            if dm_match:
-                dm_text = dm_match.group(1).strip()
-                target_info["target_personas"]["decision_makers"] = [
-                    item.strip() for item in re.split(r'[,;]|\n', dm_text)
-                    if item.strip()
-                ]
+            # Look for decision makers with more flexible patterns
+            dm_patterns = [
+                r'Decision makers?[:\s]*(.+?)(?=Influencers|$)',
+                r'•\s*Decision makers?[:\s]*(.+?)(?=•\s*Influencers|$)'
+            ]
+
+            for pattern in dm_patterns:
+                dm_match = re.search(pattern, personas_content, re.IGNORECASE | re.DOTALL)
+                if dm_match:
+                    dm_text = dm_match.group(1).strip()
+                    # Split by various delimiters
+                    dm_items = re.split(r'[,;]|\s*•\s*', dm_text)
+                    target_info["target_personas"]["decision_makers"] = [
+                        item.strip() for item in dm_items if item.strip() and len(item.strip()) > 2
+                    ]
+                    break
 
             # Look for influencers
-            inf_match = re.search(r'Influencers?[:\s]*(.+?)$',
-                                personas_content, re.IGNORECASE | re.DOTALL)
-            if inf_match:
-                inf_text = inf_match.group(1).strip()
-                target_info["target_personas"]["influencers"] = [
-                    item.strip() for item in re.split(r'[,;]|\n', inf_text)
-                    if item.strip()
-                ]
+            inf_patterns = [
+                r'Influencers?[:\s]*(.+?)$',
+                r'•\s*Influencers?[:\s]*(.+?)$'
+            ]
+
+            for pattern in inf_patterns:
+                inf_match = re.search(pattern, personas_content, re.IGNORECASE | re.DOTALL)
+                if inf_match:
+                    inf_text = inf_match.group(1).strip()
+                    # Split by various delimiters
+                    inf_items = re.split(r'[,;]|\s*•\s*', inf_text)
+                    target_info["target_personas"]["influencers"] = [
+                        item.strip() for item in inf_items if item.strip() and len(item.strip()) > 2
+                    ]
+                    break
 
         return target_info
 
